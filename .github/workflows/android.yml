@@ -1,0 +1,140 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install .NET 9 SDK and Android workload
+        run: |
+          set -e
+          curl -sSL -o dotnet-install.sh https://dot.net/v1/dotnet-install.sh
+          bash dotnet-install.sh --channel 9.0 --install-dir "$HOME/.dotnet" --no-path
+          echo "DOTNET_ROOT=$HOME/.dotnet" >> $GITHUB_ENV
+          echo "$HOME/.dotnet" >> $GITHUB_PATH
+          export DOTNET_ROOT="$HOME/.dotnet"
+          export PATH="$HOME/.dotnet:$PATH"
+          dotnet --version
+          dotnet workload install android --skip-sign-check
+          dotnet workload list
+
+      - name: Install Godot 4.7.2 .NET and export templates
+        run: |
+          set -e
+          curl -sSL -o godot.zip "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_mono_linux_x86_64.zip"
+          unzip -q godot.zip
+          echo "GODOT=$PWD/Godot_v4.7.2-stable_mono_linux_x86_64/Godot_v4.7.2-stable_mono_linux.x86_64" >> $GITHUB_ENV
+          curl -sSL -o templates.tpz "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_mono_export_templates.tpz"
+          mkdir -p ~/.local/share/godot/export_templates /tmp/tpl
+          unzip -q templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates ~/.local/share/godot/export_templates/4.7.2.stable.mono
+          ls ~/.local/share/godot/export_templates/4.7.2.stable.mono | head
+
+      - name: Install Android SDK 36 platform and build tools
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" || true
+          ls "$SDK/platforms" | tail -5
+
+      - name: Keystores and Godot editor settings
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          JDK=$(ls -d /usr/lib/jvm/temurin-17* 2>/dev/null | head -1)
+          [ -z "$JDK" ] && JDK=$(ls -d /usr/lib/jvm/*-17* 2>/dev/null | head -1)
+          [ -z "$JDK" ] && JDK="$JAVA_HOME"
+          echo "JDK=$JDK" >> $GITHUB_ENV
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          keytool -genkeypair -v -keystore "$HOME/debug.keystore" -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          keytool -genkeypair -v -keystore "$GITHUB_WORKSPACE/release.keystore" -alias phfootball \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass phfootball123 -keypass phfootball123 \
+            -dname "CN=PH FOOTBALL, OU=Game, O=Ahmed Ayman, L=Cairo, C=EG"
+          mkdir -p ~/.config/godot
+          {
+            echo '[gd_resource type="EditorSettings" format=3]'
+            echo ''
+            echo '[resource]'
+            echo "export/android/android_sdk_path = \"$SDK\""
+            echo "export/android/java_sdk_path = \"$JDK\""
+            echo "export/android/debug_keystore = \"$HOME/debug.keystore\""
+            echo 'export/android/debug_keystore_user = "androiddebugkey"'
+            echo 'export/android/debug_keystore_pass = "android"'
+            echo 'export/android/force_system_user = false'
+          } > ~/.config/godot/editor_settings-4.7.tres
+          cat ~/.config/godot/editor_settings-4.7.tres
+
+      - name: Install Android build template
+        run: |
+          set -e
+          TPL=~/.local/share/godot/export_templates/4.7.2.stable.mono
+          rm -rf android
+          mkdir -p android/build
+          unzip -q "$TPL/android_source.zip" -d android/build
+          touch android/.gdignore
+          printf '4.7.2.stable.mono' > android/build/.build_version
+          printf '4.7.2.stable.mono' > android/.build_version
+          test -f android/build/build.gradle && echo "build.gradle OK"
+
+      - name: Build C# assemblies
+        run: |
+          set -e
+          ls -l PHFootball.sln PHFootball.csproj
+          dotnet build -c Release
+          dotnet build -c ExportRelease
+
+      - name: Export APK
+        env:
+          JAVA_HOME: ${{ env.JDK }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: ${{ github.workspace }}/release.keystore
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: phfootball
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: phfootball123
+        run: |
+          set -e
+          mkdir -p build
+          set +e
+          "$GODOT" --headless --verbose --path . --export-release "Android" build/PH-FOOTBALL.apk > export.log 2>&1
+          rc=$?
+          set -e
+          echo "export rc=$rc"
+          head -60 export.log
+          echo "----- errors -----"
+          grep -inE "error|fail|what went wrong" export.log | head -40 || true
+          echo "----- tail -----"
+          tail -25 export.log
+          test $rc -eq 0
+          ls -l build/PH-FOOTBALL.apk
+
+      - name: Verify APK
+        run: |
+          set -e
+          APK=build/PH-FOOTBALL.apk
+          ls -l "$APK"
+          unzip -l "$APK" | grep -iE "libmonosgen|PHFootball.dll|GodotSharp.dll|libgodot_android" | head -10
+          unzip -l "$APK" | grep -qi "PHFootball.dll" || { echo "NO PHFootball.dll"; exit 1; }
+          unzip -l "$APK" | grep -qi "libmonosgen-2.0.so" || { echo "NO MONO RUNTIME"; exit 1; }
+          unzip -p "$APK" AndroidManifest.xml | strings | grep -i "com.ahmedayman.phfootball" || echo "package string not found in manifest dump"
+          unzip -l "$APK" | grep -iE "META-INF/.*\.(RSA|SF|MF)" | head -5 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PH-FOOTBALL-apk
+          path: build/PH-FOOTBALL.apk
+          if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: PH FOOTBALL v0.1.${{ github.run_number }}
+          body: "PH FOOTBALL — Godot 4.7.2 .NET C# build"
+          files: build/PH-FOOTBALL.apk
+          make_latest: true
